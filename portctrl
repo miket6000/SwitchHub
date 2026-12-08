@@ -1,0 +1,248 @@
+#!/usr/bin/env python3
+"""portctrl — enable, disable or flip power on switchable USB hub ports.
+
+Addresses use the kernel USB location format (the same names dmesg and
+/sys/bus/usb/devices use):
+
+    portctrl on     3-4      hub at bus 3, root port 4 -> all of its ports
+    portctrl off    3-4.2    port 2 of the hub at 3-4
+    portctrl toggle 3-4.2    flip the VBUS state of that port
+
+If the address names a hub, every downstream port of that hub is acted
+on.  If it names an ordinary device, the hub port that device occupies
+is acted on, so 'portctrl toggle 3-4.2' power-cycles whatever is plugged
+into port 2.  An empty port of an existing hub (e.g. 3-4.3) is also
+accepted.
+
+Exit status:
+    0  success — the target is power-switchable and the request was sent
+    1  the switching request failed (USB I/O or permission error)
+    2  usage error
+    3  no such device or port on this system
+    4  the target is not power-switchable: root-hub ports never gate VBUS
+       on PC hardware, and some hubs advertise no power switching
+
+Hubs that only claim "ganged" power switching (e.g. the WCH CH335F bench
+hub, whose descriptor is misconfigured) are still driven per-port via
+'uhubctl --force'.
+"""
+
+import argparse
+import os
+import re
+import shutil
+import subprocess
+import sys
+
+SYSFS_USB = "/sys/bus/usb/devices"
+
+EXIT_OK = 0
+EXIT_FAIL = 1
+EXIT_USAGE = 2  # argparse already exits with 2 on bad usage
+EXIT_NOTFOUND = 3
+EXIT_NOTSWITCHABLE = 4
+
+ADDR_RE = re.compile(r"^(\d+)-(\d+)((?:\.\d+)*)$")
+
+
+def die(code, msg):
+    print(f"portctrl: {msg}", file=sys.stderr)
+    sys.exit(code)
+
+
+def find_uhubctl():
+    exe = shutil.which("uhubctl")
+    if exe:
+        return exe
+    for cand in ("/usr/sbin/uhubctl", "/sbin/uhubctl", "/usr/local/sbin/uhubctl"):
+        if os.access(cand, os.X_OK):
+            return cand
+    return None
+
+
+def sysfs_read(dev, attr):
+    try:
+        with open(os.path.join(SYSFS_USB, dev, attr), encoding="ascii") as f:
+            return f.read().strip()
+    except OSError:
+        return None
+
+
+def device_exists(dev):
+    return os.path.isdir(os.path.join(SYSFS_USB, dev))
+
+
+def is_hub(dev):
+    if sysfs_read(dev, "bDeviceClass") == "09":
+        return True
+    return sysfs_read(dev + ":1.0", "bInterfaceClass") == "09"
+
+
+def resolve(addr):
+    """Map a user address onto (hub_location, [ports]).
+
+    A hub address means all of that hub's downstream ports; any other
+    address means the single upstream port the named device sits on.
+    """
+    if not ADDR_RE.match(addr):
+        die(EXIT_USAGE,
+            f"'{addr}' is not a valid USB location (expected e.g. 3-4 or 3-4.2)")
+
+    if device_exists(addr):
+        if is_hub(addr):
+            nports = int(sysfs_read(addr, "maxchild") or 0)
+            if nports < 1:
+                die(EXIT_NOTSWITCHABLE,
+                    f"'{addr}' is a hub but reports no downstream ports")
+            return addr, list(range(1, nports + 1))
+        # ordinary device: act on the port it occupies
+        if "." not in addr:
+            bus = addr.split("-")[0]
+            die(EXIT_NOTSWITCHABLE,
+                f"'{addr}' is not a hub and sits on root-hub bus {bus}; "
+                "root-hub ports cannot switch VBUS")
+        parent, _, last = addr.rpartition(".")
+        if not device_exists(parent) or not is_hub(parent):
+            die(EXIT_NOTSWITCHABLE,
+                f"'{addr}' is not attached to a hub ('{parent}' is not a hub)")
+        return parent, [int(last)]
+
+    # no device at that address: allow switching an empty port of a hub
+    if "." in addr:
+        parent, _, last = addr.rpartition(".")
+        port = int(last)
+        if device_exists(parent) and is_hub(parent):
+            nports = int(sysfs_read(parent, "maxchild") or 0)
+            if 1 <= port <= nports:
+                return parent, [port]
+            die(EXIT_NOTFOUND,
+                f"hub {parent} has only {nports} port(s), there is no port {port}")
+    die(EXIT_NOTFOUND, f"no USB device at '{addr}'")
+
+
+def hub_power_mode(hub):
+    """Read the hub's advertised power-switching mode.
+
+    Returns 'per-port', 'ganged', 'none' or 'unknown' (if the descriptor
+    could not be read).
+    """
+    busnum = sysfs_read(hub, "busnum")
+    devnum = sysfs_read(hub, "devnum")
+    if busnum is None or devnum is None:
+        return "unknown"
+    try:
+        out = subprocess.run(
+            ["lsusb", "-v", "-s", f"{int(busnum)}:{int(devnum)}"],
+            capture_output=True, text=True, timeout=10).stdout
+    except (OSError, subprocess.SubprocessError):
+        return "unknown"
+    m = re.search(r"wHubCharacteristic\w*\s+0x([0-9a-fA-F]+)", out)
+    if not m:
+        return "unknown"
+    mode = int(m.group(1), 16) & 0x03
+    return ("ganged", "per-port", "none", "none")[mode]
+
+
+def read_states(exe, hub, ports):
+    """Current power state per port: {'power' | 'off'}, or None on error."""
+    try:
+        res = subprocess.run([exe, "-l", hub, "-f"],
+                             capture_output=True, text=True, timeout=30)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if res.returncode != 0:
+        return None
+    states = {}
+    for line in res.stdout.splitlines():
+        m = re.match(r"\s*Port\s+(\d+):\s+[0-9a-fA-F]+\s+(off|power)\b", line)
+        if m and int(m.group(1)) in ports:
+            states[int(m.group(1))] = m.group(2)
+    return states if len(states) == len(ports) else None
+
+
+def act(exe, hub, ports, action, all_ports):
+    """Send a power action to the given ports.  Returns 0 on success."""
+    if sorted(ports) == all_ports:
+        cmd = [exe, "-l", hub, "-a", action, "-f"]
+    else:
+        plist = ",".join(str(p) for p in sorted(ports))
+        cmd = [exe, "-l", hub, "-p", plist, "-a", action, "-f"]
+    try:
+        rc = subprocess.run(cmd).returncode
+    except OSError:
+        return EXIT_FAIL
+    if rc == 0:
+        return EXIT_OK
+    if len(ports) > 1:
+        # older uhubctl may not accept comma lists: retry port by port
+        worst = EXIT_OK
+        for p in sorted(ports):
+            try:
+                rc = subprocess.run(
+                    [exe, "-l", hub, "-p", str(p), "-a", action, "-f"]).returncode
+            except OSError:
+                return EXIT_FAIL
+            worst = worst or rc
+        return worst
+    return EXIT_FAIL if rc else EXIT_OK
+
+
+def main():
+    ap = argparse.ArgumentParser(
+        prog="portctrl",
+        description="Enable, disable or flip power on switchable USB hub ports.",
+        epilog="Addresses are kernel USB locations: 3-4 (whole hub), "
+               "3-4.2 (port 2 of hub 3-4).  A plain device address targets "
+               "the port it sits on; a hub address targets all its ports.")
+    ap.add_argument("action", choices=("on", "off", "toggle"),
+                    help="apply power, remove power, or flip current state")
+    ap.add_argument("address", metavar="x-y[.z]",
+                    help="USB location, e.g. 3-4 or 3-4.2")
+    args = ap.parse_args()
+
+    exe = find_uhubctl()
+    if exe is None:
+        die(EXIT_FAIL, "uhubctl not found (is it installed?)")
+
+    hub, ports = resolve(args.address)
+
+    mode = hub_power_mode(hub)
+    if mode == "none":
+        die(EXIT_NOTSWITCHABLE,
+            f"hub {hub} advertises no power switching")
+    if mode == "ganged":
+        print(f"portctrl: note: hub {hub} advertises ganged power "
+              "switching; forcing per-port control", file=sys.stderr)
+    elif mode == "unknown":
+        print(f"portctrl: note: could not read hub {hub} power-switching "
+              "mode; attempting anyway", file=sys.stderr)
+
+    all_ports = list(range(1, int(sysfs_read(hub, "maxchild") or max(ports)) + 1))
+
+    if args.action == "toggle":
+        states = read_states(exe, hub, ports)
+        if states is None:
+            die(EXIT_FAIL, f"could not read port status of hub {hub}")
+        to_off = [p for p in ports if states[p] == "power"]
+        to_on = [p for p in ports if states[p] == "off"]
+        rc = EXIT_OK
+        if to_off:
+            rc = rc or act(exe, hub, to_off, "off", all_ports)
+        if to_on:
+            rc = rc or act(exe, hub, to_on, "on", all_ports)
+        detail = ", ".join(
+            f"{hub}.{p} -> {'off' if p in to_off else 'on'}" for p in sorted(ports))
+    else:
+        rc = act(exe, hub, ports, args.action, all_ports)
+        detail = ", ".join(f"{hub}.{p} -> {args.action}" for p in sorted(ports))
+
+    if rc:
+        die(EXIT_FAIL,
+            f"uhubctl failed (exit {rc}); check USB permissions / udev rules")
+
+    print(f"portctrl: {detail}", file=sys.stderr)
+    sys.exit(EXIT_OK)
+
+
+if __name__ == "__main__":
+    main()

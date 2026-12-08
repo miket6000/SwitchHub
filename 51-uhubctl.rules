@@ -1,0 +1,15 @@
+# uhubctl — non-root USB hub port power control
+# Rules for the custom WCH CH335F bench hub and any other hub-class device.
+# https://github.com/mvp/uhubctl (README: "Linux USB permissions")
+#
+# WCH CH334/CH335 series hubs — default VID 1a86, PID follows chip model
+# (default PID for CH335F is 335f; EEPROM/straps can customise it)
+SUBSYSTEM=="usb", DRIVER=="hub|usb", MODE="0664", GROUP="plugdev", ATTR{idVendor}=="1a86"
+# Generic fallback: any hub-class USB device
+# (covers an EEPROM-customised VID/PID on the CH335F, and the existing 05e3:0608 hub)
+SUBSYSTEM=="usb", DRIVER=="hub|usb", ATTR{bDeviceClass}=="09", MODE="0664", GROUP="plugdev"
+# Kernel 6.0+: uhubctl's sysfs power control writes to <hub>/N-*.port/disable;
+# those nodes are root-owned by default, so relax them for the plugdev group.
+SUBSYSTEM=="usb", DRIVER=="hub|usb", \
+  RUN+="/bin/sh -c \"chown -f root:plugdev $sys$devpath/*port*/disable || true\"", \
+  RUN+="/bin/sh -c \"chmod -f 660 $sys$devpath/*port*/disable || true\""
