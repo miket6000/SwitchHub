@@ -6,7 +6,7 @@ This project was specifically created to address a specific issue I had with pro
 While developing [SimpleTracker](github.com/miket6000/simpletracker) I needed to connect to multiple trackers and easily update the firmware on them. It's possible to jump straight to the DFU bootloader from within code, but not possible to get back to the application code without cycling power. After a while I got bored of plugging/unplugging the USB cable for development and so this hub was born.
 
 ## Usage ##
-Usage within Linux is fairly straight forward, you can directly use [uhubctl](https://github.com/mvp/uhubctl) or the python wrapper I created for it portctrl. portctrl allows you to list the usb ports on your device and turn them on/off/toggle if allowed by the hardware.
+Usage within Linux is fairly straight forward, you can directly use [uhubctl](https://github.com/mvp/uhubctl) or the python wrapper I created for it, portctrl. portctrl allows you to list the usb ports on your device and turn them on/off/toggle if allowed by the hardware.
 ```
 $ portctrl list
 $ portctrl on 3-4.1
